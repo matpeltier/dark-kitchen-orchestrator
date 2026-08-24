@@ -177,18 +177,64 @@ export class GitHubIssuesAdapter implements FullTrackerAdapter {
       repo: this.config.repo,
       issue_number: issueNumber,
     });
-    const current = (data.labels ?? [])
+    await this.writeNormalizedStateLabels(issueNumber, data.labels ?? [], 'blocked');
+  }
+
+  /**
+   * Normalize the canonical dk:* state label from the task's actual tracker
+   * state (#19): every dk:* state label is replaced by the single label
+   * implied by open/closed (+ dk:blocked when explicitly present). Use after
+   * manual close/reopen or any drift between labels and status.
+   */
+  public async normalizeLabels(taskId: TaskId): Promise<Task> {
+    const issueNumber = requireIssueNumber(taskId);
+    const { data } = await this.octokit.issues.get({
+      owner: this.config.owner,
+      repo: this.config.repo,
+      issue_number: issueNumber,
+    });
+    const currentLabels = (data.labels ?? []).map((l) =>
+      typeof l === 'string' ? l : (l.name ?? ''),
+    );
+    const hasState = (suffix: string): boolean =>
+      currentLabels.some((label) => label.startsWith(`${this.labelPrefix}${suffix}`));
+    const desired =
+      data.state === 'closed'
+        ? 'completed'
+        : hasState('blocked')
+          ? 'blocked'
+          : hasState('active') || hasState('running')
+            ? 'active'
+            : 'ready';
+    await this.writeNormalizedStateLabels(issueNumber, data.labels ?? [], desired);
+    const { data: refreshed } = await this.octokit.issues.get({
+      owner: this.config.owner,
+      repo: this.config.repo,
+      issue_number: issueNumber,
+    });
+    return this.normalizeIssue(refreshed);
+  }
+
+  /** Replaces every dk:* state label with exactly one canonical state label. */
+  private async writeNormalizedStateLabels(
+    issueNumber: number,
+    rawLabels: ReadonlyArray<string | { name?: string | null }>,
+    state: 'ready' | 'active' | 'blocked' | 'completed',
+  ): Promise<void> {
+    const current = rawLabels
       .map((l) => (typeof l === 'string' ? l : (l.name ?? '')))
       .filter(Boolean);
+    // Non-state dk:* labels (e.g. dk:exploratory) are preserved.
     const next = [
       ...current.filter(
-        (l) =>
-          l !== 'dk:ready' &&
-          l !== 'dk:active' &&
-          l !== 'dk:running' &&
-          !l.startsWith('dk:blocked'),
+        (label) =>
+          !label.startsWith(`${this.labelPrefix}ready`) &&
+          !label.startsWith(`${this.labelPrefix}active`) &&
+          !label.startsWith(`${this.labelPrefix}running`) &&
+          !label.startsWith(`${this.labelPrefix}blocked`) &&
+          !label.startsWith(`${this.labelPrefix}completed`),
       ),
-      'dk:blocked',
+      `${this.labelPrefix}${state}`,
     ];
     await this.octokit.issues.update({
       owner: this.config.owner,
@@ -324,9 +370,15 @@ export class GitHubIssuesAdapter implements FullTrackerAdapter {
   private resolveStatus(issue: GitHubIssue): Task['status'] {
     if (issue.state === 'closed') return 'completed';
     const labels = (issue.labels ?? []).map((l) => (typeof l === 'string' ? l : (l.name ?? '')));
-    const dkLabel = labels.find((l) => l.startsWith(this.labelPrefix));
-    if (dkLabel) {
-      const state = dkLabel.slice(this.labelPrefix.length);
+    // Only canonical state labels decide the normalized status; auxiliary
+    // dk:* labels (e.g. dk:exploratory) must not shadow them.
+    const stateLabel = labels.find((l) => {
+      if (!l.startsWith(this.labelPrefix)) return false;
+      const state = l.slice(this.labelPrefix.length);
+      return state === 'ready' || state === 'active' || state === 'running' || state === 'blocked';
+    });
+    if (stateLabel) {
+      const state = stateLabel.slice(this.labelPrefix.length);
       if (state === 'ready') return 'ready';
       if (state === 'active' || state === 'running') return 'active';
       if (state === 'blocked') return 'blocked';

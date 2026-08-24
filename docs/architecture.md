@@ -138,3 +138,31 @@ Stdio is local. HTTP defaults to `127.0.0.1:18801/mcp`, validates host/origin/bo
 ## Current composition limits
 
 The repository contains broader port contracts than the stock CLI currently composes. In particular, arbitrary native/custom plugin loading, OpenClaw YAML selection, a non-loopback Telegram webhook listener, and some verification-profile execution resources require host integration. Documentation calls these boundaries out so a declarative field is never mistaken for operational support.
+
+## Operational hardening (2026-08)
+
+Field incidents observed while running real projects through Dark Kitchen
+drove a hardening pass. The mechanisms are documented operator-side in
+[operations-hardening.md](operations-hardening.md); the design-relevant
+invariants they add:
+
+- **Durable operations.** Asynchronous agent controls acknowledge with a
+  persisted `operationId` (`agent.operation` events) before slow harness work;
+  clients poll instead of blind-retrying, and caller-supplied request ids make
+  replays idempotent.
+- **Leases over liveness guesses.** Session bindings carry activity
+  timestamps; reconciliation fails silent sessions into terminal state with a
+  durable intervention rather than letting them hold scheduler slots forever.
+- **Reconciliation over invariants-by-hope.** Scheduler bookkeeping is
+  periodically reconciled against the durable store; "forget bookkeeping" is
+  distinct from "block the task in the tracker".
+- **Evidence-gated completion.** A run that finishes without commits, evidence
+  references, or a summary ends as `completed_without_evidence`: the task is
+  paused, the PR lifecycle never runs. Verification passes without requested
+  artifacts degrade to blocked ("provenance unproven").
+- **Bounded transient retries.** Harness turns retry provider rate-limit and
+  network failures with exponential backoff only when nothing was emitted yet;
+  quota-classified errors remain failover-owned.
+- **Typed readiness.** Readiness verdicts distinguish genuinely ready tasks
+  from explicitly exploratory ones; mutable labels alone never decide
+  eligibility downstream.

@@ -791,6 +791,7 @@ export class SqliteRuntimeStore implements RuntimeStore {
     type?: string;
     limit?: number;
     afterSeq?: number;
+    order?: 'asc' | 'desc';
   }): Promise<DomainEvent[]> {
     let sql = 'SELECT * FROM events WHERE 1=1';
     const params: (string | number)[] = [];
@@ -802,7 +803,7 @@ export class SqliteRuntimeStore implements RuntimeStore {
       sql += ' AND seq > ?';
       params.push(options.afterSeq);
     }
-    sql += ' ORDER BY seq ASC';
+    sql += options?.order === 'desc' ? ' ORDER BY seq DESC' : ' ORDER BY seq ASC';
     if (options?.limit !== undefined) {
       sql += ' LIMIT ?';
       params.push(options.limit);

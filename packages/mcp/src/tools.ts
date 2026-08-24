@@ -24,15 +24,18 @@ import {
   type DomainEventOfType,
 } from '@dark-kitchen/core';
 import { dirname } from 'node:path';
+import { randomUUID } from 'node:crypto';
 import { zodSchemaFromJsonSchema } from './schema.js';
 import type {
   CapabilityControlService,
   ConfigEntitySection,
   InterventionResolutionControlService,
   RuntimeControlService,
+  RuntimeEnvReloadReport,
   TrackerControlService,
   VerificationControlService,
 } from './services.js';
+import { evaluateTaskReadiness } from '@dark-kitchen/runtime';
 
 // ─── Tool descriptors ─────────────────────────────────────────────────────────
 
@@ -624,7 +627,9 @@ export const PM_CONTROL_TOOLS: McpToolDescriptor[] = [
     name: 'dk_send_instruction',
     description:
       'Send a live instruction to a RUNNING agent session. The agent will process it ' +
-      'in its current turn — use this to steer the agent mid-task.',
+      'in its current turn — use this to steer the agent mid-task. Returns quickly with a ' +
+      'durable operationId; if delivery is not confirmed within waitMs, poll dk_get_operation ' +
+      'instead of retrying blindly. Pass your own requestId to make retries idempotent.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -632,6 +637,18 @@ export const PM_CONTROL_TOOLS: McpToolDescriptor[] = [
         instruction: {
           ...NON_EMPTY_STRING_SCHEMA,
           description: 'Instruction to send to the agent',
+        },
+        requestId: {
+          type: 'string',
+          description:
+            'Stable caller-generated id. Reusing it makes retried calls idempotent (no duplicate turns).',
+        },
+        waitMs: {
+          type: 'integer',
+          minimum: 0,
+          maximum: 120_000,
+          description:
+            'How long to wait for delivery confirmation before returning an in-progress operation id. Default 8000.',
         },
       },
       required: ['sessionId', 'instruction'],
@@ -641,7 +658,8 @@ export const PM_CONTROL_TOOLS: McpToolDescriptor[] = [
     name: 'dk_interrupt_agent',
     description:
       'Interrupt the current agent turn with an instruction (cancel + send). Use to ' +
-      'redirect an agent that is going down the wrong path.',
+      'redirect an agent that is going down the wrong path. Returns a durable operationId; ' +
+      'poll dk_get_operation when the call does not settle within waitMs.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -650,6 +668,25 @@ export const PM_CONTROL_TOOLS: McpToolDescriptor[] = [
           ...NON_EMPTY_STRING_SCHEMA,
           description: 'Instruction to send after interrupting',
         },
+        requestId: { type: 'string' },
+        waitMs: { type: 'integer', minimum: 0, maximum: 120_000 },
+      },
+      required: ['sessionId', 'instruction'],
+    },
+  },
+  {
+    name: 'dk_redirect_agent',
+    description:
+      'Atomically redirect an agent with an instruction: live interrupt when the session is ' +
+      'still reachable, otherwise stop + restart and deliver the instruction to the fresh ' +
+      'session (#7). The response states which mode happened and which session is now active.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        sessionId: NON_EMPTY_STRING_SCHEMA,
+        instruction: NON_EMPTY_STRING_SCHEMA,
+        requestId: { type: 'string' },
+        waitMs: { type: 'integer', minimum: 0, maximum: 120_000 },
       },
       required: ['sessionId', 'instruction'],
     },
@@ -668,20 +705,28 @@ export const PM_CONTROL_TOOLS: McpToolDescriptor[] = [
   {
     name: 'dk_restart_agent',
     description:
-      'Restart a stopped/failed agent through the runtime service, preserving the run, worktree, and audit history.',
+      'Restart a stopped/failed agent through the runtime service, preserving the run, worktree, and audit history. Returns a durable operationId; poll dk_get_operation if it does not settle within waitMs.',
     inputSchema: {
       type: 'object',
-      properties: { sessionId: NON_EMPTY_STRING_SCHEMA },
+      properties: {
+        sessionId: NON_EMPTY_STRING_SCHEMA,
+        requestId: { type: 'string' },
+        waitMs: { type: 'integer', minimum: 0, maximum: 120_000 },
+      },
       required: ['sessionId'],
     },
   },
   {
     name: 'dk_retry_agent',
     description:
-      'Retry the failed workflow call represented by an agent session through durable runtime policy.',
+      'Retry the failed workflow call represented by an agent session through durable runtime policy. Returns a durable operationId; poll dk_get_operation if it does not settle within waitMs.',
     inputSchema: {
       type: 'object',
-      properties: { sessionId: NON_EMPTY_STRING_SCHEMA },
+      properties: {
+        sessionId: NON_EMPTY_STRING_SCHEMA,
+        requestId: { type: 'string' },
+        waitMs: { type: 'integer', minimum: 0, maximum: 120_000 },
+      },
       required: ['sessionId'],
     },
   },
@@ -752,12 +797,54 @@ export const PM_CONTROL_TOOLS: McpToolDescriptor[] = [
     name: 'dk_stop_task',
     description:
       'Stop a task completely: pauses it, removes it from active/completed bookkeeping, and ' +
-      'sets it blocked on the tracker so it stays stopped across daemon restarts.',
+      '(by default) sets it blocked on the tracker so it stays stopped across daemon restarts. ' +
+      'Set blockOnTracker=false to only clear scheduler bookkeeping without touching the ' +
+      'tracker — the right choice when cleaning up a ghost run for an already-finished task (#6).',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        taskId: NON_EMPTY_STRING_SCHEMA,
+        blockOnTracker: {
+          type: 'boolean',
+          description: 'Also mark the task blocked on the tracker. Default true.',
+        },
+      },
+      required: ['taskId'],
+    },
+  },
+  {
+    name: 'dk_forget_task_bookkeeping',
+    description:
+      'Drop every scheduler bookkeeping entry (active run, completed marker, paused marker) ' +
+      'for a task WITHOUT pausing it and WITHOUT touching the tracker. Use this to clean up ' +
+      'ghost scheduler entries blocking concurrency slots for tasks that already finished; ' +
+      'blocking a task on purpose remains dk_stop_task.',
     inputSchema: {
       type: 'object',
       properties: { taskId: NON_EMPTY_STRING_SCHEMA },
       required: ['taskId'],
     },
+  },
+  {
+    name: 'dk_reconcile_scheduler',
+    description:
+      'Reconcile scheduler bookkeeping against durable store reality: drop active-run entries ' +
+      'whose runs are terminal or have no active agent session left (ghost runs), and return ' +
+      'the dropped task ids.',
+    inputSchema: { type: 'object', properties: {}, required: [] },
+  },
+  {
+    name: 'dk_get_operation',
+    description:
+      'Get the durable status of an asynchronous control operation (send instruction, ' +
+      'interrupt, redirect, restart, retry): dispatched/completed/failed plus its error or ' +
+      'result summary. Use after a timeout instead of re-issuing the original call.',
+    inputSchema: {
+      type: 'object',
+      properties: { operationId: NON_EMPTY_STRING_SCHEMA },
+      required: ['operationId'],
+    },
+    annotations: { readOnlyHint: true },
   },
   {
     name: 'dk_restart_task',
@@ -805,6 +892,53 @@ export const PM_CONTROL_TOOLS: McpToolDescriptor[] = [
     description: 'Store diagnostics: schema version, table row counts, SQLite integrity check.',
     inputSchema: { type: 'object', properties: {}, required: [] },
   },
+  {
+    name: 'dk_reload_runtime_env',
+    description:
+      'Re-read the project .dark-kitchen/.env file into the daemon process environment ' +
+      '(variables already set are kept). Returns the loaded and skipped variable NAMES only — ' +
+      'never values (#3/#21). New agent sessions then see the reloaded variables.',
+    inputSchema: { type: 'object', properties: {}, required: [] },
+  },
+  {
+    name: 'dk_get_process_metrics',
+    description:
+      'Daemon process metrics (RSS/heap, CPU time, uptime) plus current scheduler slot usage, ' +
+      'for spotting resource drift (#22).',
+    inputSchema: { type: 'object', properties: {}, required: [] },
+    annotations: { readOnlyHint: true },
+  },
+];
+
+export const TRACKER_MAINTENANCE_TOOLS: McpToolDescriptor[] = [
+  {
+    name: 'dk_normalize_task_labels',
+    description:
+      'Normalize the canonical dk:* state label of one task from its tracker status: remove ' +
+      'every stale dk:* state label and write the single implied label (#19), e.g. after a ' +
+      'task was closed while still carrying dk:blocked.',
+    inputSchema: {
+      type: 'object',
+      properties: { taskId: NON_EMPTY_STRING_SCHEMA },
+      required: ['taskId'],
+    },
+  },
+  {
+    name: 'dk_explain_task_readiness',
+    description:
+      'Explain whether a task is genuinely ready, blocked, or only exploratory-ready: checks ' +
+      'status plus every blocking dependency status instead of trusting the mutable dk:ready ' +
+      'label alone (#20/#32). Exploratory runs must not claim primary-target validation.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        projectId: NON_EMPTY_STRING_SCHEMA,
+        taskId: NON_EMPTY_STRING_SCHEMA,
+      },
+      required: ['projectId', 'taskId'],
+    },
+    annotations: { readOnlyHint: true },
+  },
 ];
 
 export const ALL_TOOLS = [
@@ -814,9 +948,12 @@ export const ALL_TOOLS = [
   ...VERIFICATION_TOOLS,
   ...CAPABILITY_TOOLS,
   ...PM_CONTROL_TOOLS,
+  ...TRACKER_MAINTENANCE_TOOLS,
 ];
 
 // ─── Tool handler ─────────────────────────────────────────────────────────────
+
+export type { RuntimeEnvReloadReport };
 
 export interface McpContext {
   tracker?: FullTrackerAdapter;
@@ -831,6 +968,10 @@ export interface McpContext {
   verification?: VerificationControlService;
   capabilities?: CapabilityControlService;
   interventionResolutionControls?: InterventionResolutionControlService;
+  /** Reloads the project .env into the daemon process (names-only report). */
+  runtimeEnv?: { reload(): Promise<RuntimeEnvReloadReport> };
+  /** Daemon process metrics for resource-drift monitoring. */
+  processMetrics?: () => Record<string, unknown>;
 }
 
 export type ToolErrorCode =
@@ -842,6 +983,7 @@ export type ToolErrorCode =
   | 'authorization_failed'
   | 'service_unavailable'
   | 'operation_failed'
+  | 'configuration_error'
   | 'unknown_tool';
 
 export type ToolResult =
@@ -1329,6 +1471,139 @@ export async function handleTool(
 
 // ─── PM control-plane helpers ────────────────────────────────────────────────
 
+/**
+ * Durable operation envelope for asynchronous agent controls (#9/#31).
+ *
+ * A dispatched event is persisted BEFORE any slow harness work so the caller
+ * always has a queryable operation id. The call settles normally when it
+ * finishes within `waitMs`; otherwise it returns `{accepted, in-progress}`
+ * while the work continues — the correct client behavior is to poll
+ * dk_get_operation, never to blind-retry (the underlying service dedupes by
+ * requestId regardless).
+ */
+async function dispatchAgentOperation(
+  ctx: McpContext,
+  tool: string,
+  args: Record<string, unknown>,
+  exec: () => Promise<unknown>,
+): Promise<ToolResult> {
+  const requestedId = typeof args['requestId'] === 'string' ? args['requestId'].trim() : '';
+  const operationId = requestedId || `op-${randomUUID()}`;
+  const waitMsRaw = Number(args['waitMs'] ?? 8_000);
+  const waitMs = Math.min(Math.max(Number.isFinite(waitMsRaw) ? waitMsRaw : 8_000, 0), 120_000);
+
+  const appendOperationEvent = async (
+    status: 'dispatched' | 'completed' | 'failed',
+    extras?: { readonly error?: string; readonly resultSummary?: string },
+  ): Promise<void> => {
+    if (typeof ctx.store?.appendEvent !== 'function') return;
+    await ctx.store
+      .appendEvent({
+        id: createEventId(`agent-operation-${randomUUID()}`),
+        type: 'agent.operation',
+        occurredAt: new Date().toISOString(),
+        payload: {
+          operationId,
+          tool,
+          status,
+          ...(typeof args['sessionId'] === 'string' ? { sessionId: args['sessionId'] } : {}),
+          ...(extras?.error !== undefined ? { error: extras.error } : {}),
+          ...(extras?.resultSummary !== undefined ? { resultSummary: extras.resultSummary } : {}),
+        },
+      })
+      .catch(() => {});
+  };
+
+  await appendOperationEvent('dispatched');
+
+  let settled = false;
+  const work = exec()
+    .then(async (data) => {
+      settled = true;
+      const summary = summarizeOperationResult(data);
+      await appendOperationEvent(
+        'completed',
+        summary !== undefined ? { resultSummary: summary } : {},
+      );
+      return data;
+    })
+    .catch(async (error: unknown) => {
+      settled = true;
+      await appendOperationEvent('failed', {
+        error: sanitizeErrorMessage(error instanceof Error ? error.message : String(error)),
+      });
+      throw error;
+    });
+
+  if (waitMs === 0 && !settled) {
+    void work.catch(() => undefined);
+    return ok({
+      accepted: true,
+      operationId,
+      status: 'dispatched',
+      pollWith: 'dk_get_operation',
+    });
+  }
+
+  type Outcome =
+    | { readonly kind: 'value'; readonly value: unknown }
+    | { readonly kind: 'error'; readonly error: unknown }
+    | undefined;
+  const outcome: Outcome = await new Promise((resolve) => {
+    let pending = true;
+    const timer = setTimeout(() => {
+      if (pending) {
+        pending = false;
+        resolve(undefined);
+      }
+    }, waitMs);
+    timer.unref?.();
+    work.then(
+      (value) => {
+        if (pending) {
+          pending = false;
+          clearTimeout(timer);
+          resolve({ kind: 'value', value });
+        }
+      },
+      (error: unknown) => {
+        if (pending) {
+          pending = false;
+          clearTimeout(timer);
+          resolve({ kind: 'error', error });
+        }
+      },
+    );
+  });
+
+  if (outcome === undefined) {
+    return ok({
+      accepted: true,
+      operationId,
+      status: 'in-progress',
+      note:
+        'The operation was dispatched and is still running. Poll dk_get_operation with this ' +
+        'operation id instead of re-issuing the call.',
+    });
+  }
+  if (outcome.kind === 'error') return errorFromException(outcome.error);
+  return ok(
+    isRecord(outcome.value)
+      ? { ...outcome.value, operationId, status: 'completed' }
+      : { result: outcome.value, operationId, status: 'completed' },
+  );
+}
+
+function summarizeOperationResult(data: unknown): string | undefined {
+  if (!isRecord(data)) return undefined;
+  const parts: string[] = [];
+  for (const key of ['mode', 'sessionId', 'id', 'state']) {
+    const value = data[key];
+    if (typeof value === 'string' && value.length > 0) parts.push(`${key}=${value}`);
+  }
+  return parts.length > 0 ? sanitizeErrorMessage(parts.join(' ').slice(0, 300)) : undefined;
+}
+
 export async function handlePmTool(
   name: string,
   args: Record<string, unknown>,
@@ -1401,20 +1676,45 @@ export async function handlePmTool(
 
       case 'dk_send_instruction': {
         if (!ctx.agentControls) return err('No agent control service configured');
-        await ctx.agentControls.sendInstruction(
-          String(args['sessionId']) as import('@dark-kitchen/core').AgentSessionId,
-          String(args['instruction']),
+        return dispatchAgentOperation(ctx, name, args, () =>
+          ctx
+            .agentControls!.sendInstruction(
+              String(args['sessionId']) as import('@dark-kitchen/core').AgentSessionId,
+              String(args['instruction']),
+              typeof args['requestId'] === 'string' && args['requestId'].trim()
+                ? { requestId: args['requestId'].trim() }
+                : {},
+            )
+            .then(() => ({ sent: true })),
         );
-        return ok({ sent: true });
       }
 
       case 'dk_interrupt_agent': {
         if (!ctx.agentControls) return err('No agent control service configured');
-        await ctx.agentControls.interruptAndSend(
-          String(args['sessionId']) as import('@dark-kitchen/core').AgentSessionId,
-          String(args['instruction']),
+        return dispatchAgentOperation(ctx, name, args, () =>
+          ctx
+            .agentControls!.interruptAndSend(
+              String(args['sessionId']) as import('@dark-kitchen/core').AgentSessionId,
+              String(args['instruction']),
+              typeof args['requestId'] === 'string' && args['requestId'].trim()
+                ? { requestId: args['requestId'].trim() }
+                : {},
+            )
+            .then(() => ({ interrupted: true })),
         );
-        return ok({ interrupted: true });
+      }
+
+      case 'dk_redirect_agent': {
+        if (!ctx.agentControls) return err('No agent control service configured');
+        return dispatchAgentOperation(ctx, name, args, () =>
+          ctx.agentControls!.redirectAgent(
+            String(args['sessionId']),
+            String(args['instruction']),
+            typeof args['requestId'] === 'string' && args['requestId'].trim()
+              ? { requestId: args['requestId'].trim() }
+              : {},
+          ),
+        );
       }
 
       case 'dk_stop_agent': {
@@ -1432,7 +1732,9 @@ export async function handlePmTool(
             'No audited agent restart service configured; the existing session was not reused.',
           );
         }
-        return ok(await ctx.runtimeControls.restartAgent(String(args['sessionId'])));
+        return dispatchAgentOperation(ctx, name, args, () =>
+          ctx.runtimeControls!.restartAgent(String(args['sessionId'])),
+        );
       }
 
       case 'dk_retry_agent': {
@@ -1442,7 +1744,9 @@ export async function handlePmTool(
             'No durable agent retry service configured; restart was not simulated.',
           );
         }
-        return ok(await ctx.runtimeControls.retryAgent(String(args['sessionId'])));
+        return dispatchAgentOperation(ctx, name, args, () =>
+          ctx.runtimeControls!.retryAgent(String(args['sessionId'])),
+        );
       }
 
       case 'dk_switch_agent_profile': {
@@ -1495,9 +1799,58 @@ export async function handlePmTool(
       case 'dk_stop_task': {
         if (!ctx.supervisor) return err('No supervisor configured');
         const taskId = String(args['taskId']) as import('@dark-kitchen/core').TaskId;
+        const blockOnTracker = args['blockOnTracker'] !== false;
         ctx.supervisor.stopTask(taskId);
-        await ctx.tracker?.setBlocked(taskId);
-        return ok({ stopped: true, taskId, blocked: true });
+        if (blockOnTracker) {
+          await ctx.tracker?.setBlocked(taskId);
+        }
+        return ok({
+          stopped: true,
+          taskId,
+          blocked: blockOnTracker && Boolean(ctx.tracker),
+          blockedOnTracker: blockOnTracker && Boolean(ctx.tracker),
+        });
+      }
+
+      case 'dk_forget_task_bookkeeping': {
+        if (!ctx.supervisor) return err('No supervisor configured');
+        const taskId = String(args['taskId']) as import('@dark-kitchen/core').TaskId;
+        ctx.supervisor.forgetBookkeeping(taskId);
+        return ok({ forgotten: true, taskId, trackerTouched: false });
+      }
+
+      case 'dk_reconcile_scheduler': {
+        if (!ctx.supervisor) return err('No supervisor configured');
+        if (!ctx.store) return err('No runtime store configured');
+        const dropped = await ctx.supervisor.reconcileWithStore(ctx.store);
+        return ok({ droppedTaskIds: dropped, droppedCount: dropped.length });
+      }
+
+      case 'dk_get_operation': {
+        if (!ctx.store) return err('No runtime store configured');
+        const wanted = String(args['operationId']);
+        // Newest first: the operation must remain queryable long after the
+        // first 500 control-plane events (listEvents defaults to oldest-first).
+        const events = await ctx.store.listEvents({
+          type: 'agent.operation',
+          limit: 200,
+          order: 'desc',
+        });
+        const matching = events.filter(
+          (event): event is import('@dark-kitchen/core').DomainEventOfType<'agent.operation'> =>
+            event.type === 'agent.operation' && event.payload.operationId === wanted,
+        );
+        const latest = matching[0];
+        if (!latest) return fail('not_found', `Operation "${wanted}" not found`);
+        return ok({
+          operationId: latest.payload.operationId,
+          tool: latest.payload.tool,
+          status: latest.payload.status,
+          occurredAt: latest.occurredAt,
+          sessionId: latest.payload.sessionId ?? null,
+          error: latest.payload.error ?? null,
+          resultSummary: latest.payload.resultSummary ?? null,
+        });
       }
 
       case 'dk_restart_task': {
@@ -1518,6 +1871,7 @@ export async function handlePmTool(
         const events = await ctx.store.listEvents({
           type: 'agent-session.transcript',
           limit: 500,
+          order: 'desc',
         });
         const entries = events
           .filter(
@@ -1525,16 +1879,30 @@ export async function handlePmTool(
               event.type === 'agent-session.transcript' &&
               String(event.payload.agentSessionId) === wanted,
           )
-          .slice(-limit)
+          .slice(0, Math.min(limit, 200))
+          .reverse()
           .map((event) => ({
             occurredAt: event.occurredAt,
             state: event.payload.state,
+            kind: event.payload.kind ?? null,
             output: event.payload.output ?? null,
             error: event.payload.error ?? null,
             taskId: event.payload.taskId ?? null,
             runId: event.payload.runId ?? null,
           }));
-        return ok({ sessionId: wanted, entries });
+        return ok({
+          sessionId: wanted,
+          entries,
+          available: entries.length > 0,
+          ...(entries.length === 0
+            ? {
+                unavailableReason:
+                  'No transcript events were persisted for this session. The session may have ' +
+                  'produced no streamed output, or the harness did not report any event before ' +
+                  'terminating. Treat the run as unevidenced rather than successful.',
+              }
+            : {}),
+        });
       }
 
       case 'dk_get_task_lifecycle': {
@@ -1583,6 +1951,66 @@ export async function handlePmTool(
         return ok(ctx.store.getDiagnostics());
       }
 
+      case 'dk_reload_runtime_env': {
+        if (!ctx.runtimeEnv) {
+          return fail('service_unavailable', 'No runtime environment reload service configured');
+        }
+        return ok(await ctx.runtimeEnv.reload());
+      }
+
+      case 'dk_get_process_metrics': {
+        if (ctx.processMetrics) return ok(ctx.processMetrics());
+        const memory = process.memoryUsage();
+        return ok({
+          pid: process.pid,
+          uptimeSeconds: Math.round(process.uptime()),
+          rssBytes: memory.rss,
+          heapUsedBytes: memory.heapUsed,
+          cpuUserMicros: Number(process.cpuUsage().user),
+          cpuSystemMicros: Number(process.cpuUsage().system),
+          activeRuns: ctx.supervisor ? ctx.supervisor.getActiveRuns().size : null,
+        });
+      }
+
+      case 'dk_normalize_task_labels': {
+        if (!ctx.trackerControls?.normalizeLabels) {
+          return fail(
+            'service_unavailable',
+            'The configured tracker does not support label normalization',
+          );
+        }
+        return ok(await ctx.trackerControls.normalizeLabels(String(args['taskId'])));
+      }
+
+      case 'dk_explain_task_readiness': {
+        const graph = await getTaskGraph(String(args['projectId']), ctx);
+        const wanted = String(args['taskId']);
+        let target: Record<string, unknown> | undefined;
+        const statusById = new Map<string, string>();
+        for (const raw of graph.tasks) {
+          if (!isRecord(raw)) continue;
+          const id = String(raw['id'] ?? '');
+          statusById.set(id, String(raw['status'] ?? 'unknown'));
+          if (id === wanted) target = raw;
+        }
+        if (!target) return fail('not_found', `Task "${wanted}" not found in graph`);
+        const blockers = (Array.isArray(graph.dependencies) ? graph.dependencies : [])
+          .filter(isRecord)
+          .filter((dep) => String(dep['taskId'] ?? '') === wanted)
+          .map((dep) => ({
+            taskId: String(dep['dependsOnTaskId'] ?? '') as import('@dark-kitchen/core').TaskId,
+            status: statusById.get(String(dep['dependsOnTaskId'] ?? '')) ?? 'unknown',
+          }));
+        const labels = Array.isArray(target['labels'])
+          ? target['labels'].map((label) => String(label))
+          : [];
+        const verdict = evaluateTaskReadiness(
+          { status: String(target['status'] ?? 'unknown'), labels },
+          blockers,
+        );
+        return ok({ taskId: wanted, ...verdict, blockers });
+      }
+
       default:
         return err(`Unknown PM tool: ${name}`);
     }
@@ -1623,6 +2051,9 @@ function fail(
 function errorFromException(error: unknown): ToolResult {
   const message = sanitizeErrorMessage(error instanceof Error ? error.message : String(error));
   const name = error instanceof Error ? error.name : '';
+  if (name === 'VerificationUnconfiguredError') {
+    return fail('configuration_error', message, undefined, false);
+  }
   if (name === 'ServiceUnavailableError') {
     return fail('service_unavailable', message, undefined, true);
   }

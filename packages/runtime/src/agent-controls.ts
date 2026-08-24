@@ -16,6 +16,8 @@ import type {
   Run,
   RunId,
   RuntimeStore,
+  TaskId,
+  WorkspaceId,
 } from '@dark-kitchen/core';
 import { createAgentSessionId, createEventId } from '@dark-kitchen/core';
 import type { HarnessProfile, HarnessRuntime } from '@dark-kitchen/harness';
@@ -47,6 +49,8 @@ export interface AgentInspection {
     readonly reasoning?: string;
   };
   readonly lastActivityAt: string;
+  /** True when the session is active but its last activity exceeds the staleness timeout. */
+  readonly isStale?: boolean;
   readonly error?: string;
   readonly usage?: Readonly<Record<string, number>>;
   readonly controls: {
@@ -75,6 +79,27 @@ export interface AgentControlService {
     instruction: string,
     options?: AgentControlRequestOptions,
   ): Promise<void>;
+  /**
+   * Atomically redirect an agent with an instruction: live interrupt when the
+   * session is still reachable, otherwise a forced stop + restart that
+   * delivers the instruction to the replacement session. The returned mode
+   * makes the final state explicit instead of leaving callers guessing.
+   */
+  redirectAgent(
+    sessionId: string,
+    instruction: string,
+    options?: AgentControlRequestOptions,
+  ): Promise<{ readonly mode: 'interrupted' | 'restarted'; readonly sessionId: AgentSessionId }>;
+  /**
+   * Fail every active session whose durable binding shows no activity for
+   * longer than the configured staleness timeout, reporting a stuck-agent
+   * failure for each. This is the heartbeat/lease recovery for sessions left
+   * `running` by a dead backend.
+   */
+  reconcileStaleAgents(): Promise<{
+    readonly checked: number;
+    readonly stalled: readonly AgentSessionId[];
+  }>;
   stopSession(sessionId: AgentSessionId, options?: AgentControlRequestOptions): Promise<void>;
   restartSession(
     sessionId: AgentSessionId,
@@ -109,6 +134,12 @@ export interface DefaultAgentControlServiceOptions {
   ) => ResolvedControlTarget | undefined | Promise<ResolvedControlTarget | undefined>;
   readonly now?: () => string;
   readonly requestId?: () => string;
+  /**
+   * A session whose binding shows no activity for this long is considered
+   * stale by reconcileStaleAgents and failed with a stuck-agent report.
+   * Defaults to 30 minutes; 0 disables staleness reconciliation.
+   */
+  readonly stalenessTimeoutMs?: number;
   readonly reportRuntimeFailure?: (failure: {
     readonly kind: 'auth' | 'quota' | 'rate-limit' | 'stuck-agent' | 'agent-failure';
     readonly sessionId: AgentSessionId;
@@ -134,6 +165,8 @@ type AuditAction =
   | 'resume-run'
   | 'retry-run';
 
+const DEFAULT_STALENESS_TIMEOUT_MS = 30 * 60 * 1000;
+
 export class DefaultAgentControlService implements AgentControlService {
   private readonly store: RuntimeStore & AgentSessionRuntimeBindingStore;
   private readonly resolveRuntime: DefaultAgentControlServiceOptions['resolveRuntime'];
@@ -141,6 +174,7 @@ export class DefaultAgentControlService implements AgentControlService {
   private readonly now: () => string;
   private readonly createRequestId: () => string;
   private readonly reportRuntimeFailure?: DefaultAgentControlServiceOptions['reportRuntimeFailure'];
+  private readonly stalenessTimeoutMs: number;
   private readonly inFlight = new Map<string, Promise<unknown>>();
   private readonly suppressedCancellationEvents = new Set<AgentSessionId>();
   private readonly controlLog: Array<{ sessionId: string; action: string; at: string }> = [];
@@ -159,12 +193,14 @@ export class DefaultAgentControlService implements AgentControlService {
       this.now = optionsOrStore.now ?? (() => new Date().toISOString());
       this.createRequestId = optionsOrStore.requestId ?? randomUUID;
       this.reportRuntimeFailure = optionsOrStore.reportRuntimeFailure;
+      this.stalenessTimeoutMs = optionsOrStore.stalenessTimeoutMs ?? DEFAULT_STALENESS_TIMEOUT_MS;
       return;
     }
     this.store = optionsOrStore as RuntimeStore & AgentSessionRuntimeBindingStore;
     this.resolveRuntime = (_runtimeId, runtimeKind) => legacyGetRuntime?.(runtimeKind);
     this.now = () => new Date().toISOString();
     this.createRequestId = randomUUID;
+    this.stalenessTimeoutMs = DEFAULT_STALENESS_TIMEOUT_MS;
   }
 
   public async registerSession(input: RegisterAgentSessionInput): Promise<void> {
@@ -274,6 +310,91 @@ export class DefaultAgentControlService implements AgentControlService {
       await this.audit('stop', session, binding, options.requestId);
       this.log(sessionId, 'stop');
     });
+  }
+
+  public async redirectAgent(
+    sessionId: string,
+    instruction: string,
+    options: AgentControlRequestOptions = {},
+  ): Promise<{ readonly mode: 'interrupted' | 'restarted'; readonly sessionId: AgentSessionId }> {
+    const prompt = requireInstruction(instruction);
+    const id = createAgentSessionId(sessionId);
+    try {
+      await this.interruptAndSend(id, prompt, options);
+      return { mode: 'interrupted', sessionId: id };
+    } catch (interruptError) {
+      // Only fall through to the destructive restart path when the live
+      // redirect is impossible because the session is gone or not active. A
+      // transient runtime failure must propagate untouched so a healthy
+      // session is never killed by a fallback (#review 8).
+      const message =
+        interruptError instanceof Error ? interruptError.message : String(interruptError);
+      const fallbackEligible =
+        (interruptError instanceof AgentControlError &&
+          /not active|not found|no durable runtime binding/iu.test(message)) ||
+        /not found/iu.test(message);
+      if (!fallbackEligible) throw interruptError;
+      let source: AgentSession | undefined;
+      try {
+        source = await this.requireSession(id);
+      } catch {
+        throw interruptError;
+      }
+      if (!isTerminal(source.state)) {
+        await this.stopSession(
+          id,
+          options.requestId ? { requestId: `${options.requestId}:redirect-stop` } : {},
+        ).catch(() => undefined);
+      }
+      const replacement = await this.restartSession(
+        id,
+        options.requestId ? { requestId: `${options.requestId}:redirect-restart` } : {},
+      );
+      await this.sendInstruction(
+        replacement.id,
+        prompt,
+        options.requestId ? { requestId: `${options.requestId}:redirect-send` } : {},
+      ).catch(() => undefined);
+      return { mode: 'restarted', sessionId: replacement.id };
+    }
+  }
+
+  public async reconcileStaleAgents(): Promise<{
+    readonly checked: number;
+    readonly stalled: readonly AgentSessionId[];
+  }> {
+    if (this.stalenessTimeoutMs <= 0) return { checked: 0, stalled: [] };
+    const sessions = await this.listSessions();
+    const now = Date.now();
+    const stalled: AgentSessionId[] = [];
+    for (const session of sessions) {
+      if (!isActive(session.state)) continue;
+      const binding = await this.store.getAgentSessionRuntimeBinding(session.id);
+      if (!binding) continue;
+      const lastSeen = Date.parse(binding.lastActivityAt || session.updatedAt);
+      if (!Number.isFinite(lastSeen)) continue;
+      if (now - lastSeen < this.stalenessTimeoutMs) continue;
+      stalled.push(session.id);
+      const summary = `Stale agent session failed after no activity for ${Math.round(
+        (now - lastSeen) / 1_000,
+      )}s (lease timeout ${Math.round(this.stalenessTimeoutMs / 1_000)}s).`;
+      await this.saveSessionState(session, 'failed');
+      await this.store.saveAgentSessionRuntimeBinding({
+        ...binding,
+        lastError: summary,
+        updatedAt: this.now(),
+      });
+      this.log(session.id, 'reconcile-stale → failed');
+      if (this.reportRuntimeFailure) {
+        await this.reportRuntimeFailure({
+          kind: 'stuck-agent',
+          sessionId: session.id,
+          runId: session.runId,
+          summary,
+        });
+      }
+    }
+    return { checked: sessions.length, stalled };
   }
 
   public async restartSession(
@@ -422,6 +543,22 @@ export class DefaultAgentControlService implements AgentControlService {
         );
       }
       const sourceBinding = await this.requireBinding(sessionId);
+
+      // Duplicate-work guard (#8): when an earlier restart/retry already
+      // produced a live replacement for the same (taskId, roleId, workspace),
+      // reuse it instead of creating a second concurrent agent on the same
+      // worktree branch.
+      const activeSibling = await this.findActiveRoleSession(
+        source.taskId,
+        source.workspaceId,
+        sourceBinding.roleId,
+        source.id,
+      );
+      if (activeSibling) {
+        this.log(source.id, `${action} → reused active ${activeSibling.id} (role dedup)`);
+        return activeSibling;
+      }
+
       const existing = await this.findExistingReplacement(
         source,
         action,
@@ -540,6 +677,25 @@ export class DefaultAgentControlService implements AgentControlService {
     return undefined;
   }
 
+  private async findActiveRoleSession(
+    taskId: TaskId,
+    workspaceId: WorkspaceId,
+    roleId: string | undefined,
+    excludeSessionId: AgentSessionId,
+  ): Promise<AgentSession | undefined> {
+    const sessions = await this.store.listAgentSessions();
+    for (const session of sessions) {
+      if (session.id === excludeSessionId) continue;
+      if (!isActive(session.state)) continue;
+      if (session.taskId !== taskId || session.workspaceId !== workspaceId) continue;
+      const binding = await this.store.getAgentSessionRuntimeBinding(session.id);
+      if (!binding?.sessionId) continue;
+      if ((binding.roleId ?? undefined) !== (roleId ?? undefined)) continue;
+      return session;
+    }
+    return undefined;
+  }
+
   private async inspect(session: AgentSession): Promise<AgentInspection> {
     const binding = await this.store.getAgentSessionRuntimeBinding(session.id);
     const runtime = binding
@@ -561,6 +717,7 @@ export class DefaultAgentControlService implements AgentControlService {
           }
         : {}),
       lastActivityAt: binding?.lastActivityAt ?? session.updatedAt,
+      ...(this.isSessionStale(session, binding) ? { isStale: true } : {}),
       ...(binding?.lastError ? { error: binding.lastError } : {}),
       ...(binding?.usage ? { usage: binding.usage } : {}),
       controls: {
@@ -579,6 +736,16 @@ export class DefaultAgentControlService implements AgentControlService {
         switchProfile: isTerminal(session.state) && Boolean(binding && this.resolveProfile),
       },
     };
+  }
+
+  private isSessionStale(
+    session: AgentSession,
+    binding: AgentSessionRuntimeBinding | undefined,
+  ): boolean {
+    if (!isActive(session.state) || this.stalenessTimeoutMs <= 0) return false;
+    const lastSeen = Date.parse(binding?.lastActivityAt || session.updatedAt);
+    if (!Number.isFinite(lastSeen)) return false;
+    return Date.now() - lastSeen >= this.stalenessTimeoutMs;
   }
 
   private async requireSession(sessionId: AgentSessionId): Promise<AgentSession> {

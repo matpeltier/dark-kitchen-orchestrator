@@ -234,6 +234,9 @@ importers:
       '@dark-kitchen/tracker':
         specifier: workspace:*
         version: link:../tracker
+      '@dark-kitchen/verification':
+        specifier: workspace:*
+        version: link:../verification
       '@modelcontextprotocol/sdk':
         specifier: 1.30.0
         version: 1.30.0(zod@4.4.3)

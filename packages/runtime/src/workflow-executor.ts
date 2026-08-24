@@ -227,6 +227,18 @@ export async function executeWorkflow(
       ? await attestArtifacts(result.evidenceRefs, workspace.path)
       : undefined;
 
+    // Evidence gate (#29): a "successful" run with no commits, no evidence
+    // artifacts and no summary produced nothing verifiable. It must not close
+    // the task or trigger the PR lifecycle as if work had happened.
+    const completedWithoutEvidence =
+      workflowSucceeded &&
+      !result.noCodeOutcome &&
+      assessEvidenceCompleteness({
+        commits,
+        ...(result.evidenceRefs ? { evidenceRefs: result.evidenceRefs } : {}),
+        summary: result.summary ?? '',
+      }).hasNoEvidence;
+
     outcome = {
       success: workflowSucceeded,
       summary: result.summary,
@@ -237,6 +249,7 @@ export async function executeWorkflow(
       reviewPassed: result.reviewPassed,
       worktreeClean,
       journalPath,
+      ...(completedWithoutEvidence ? { completedWithoutEvidence: true } : {}),
       ...(result.noCodeOutcome ? { noCodeOutcome: true } : {}),
       ...(verificationSummary ? { verificationGateSummary: verificationSummary } : {}),
       ...(result.evidenceRefs ? { evidenceRefs: result.evidenceRefs } : {}),
@@ -284,6 +297,23 @@ function buildTaskPrompt(task: WorkflowTask): string {
     lines.push('', 'TASK DESCRIPTION:', task.description);
   }
   return lines.join('\n');
+}
+
+/**
+ * Pure evidence-completeness assessment for a finished run (#29). A run "has
+ * no evidence" when it produced no commits, no evidence references and an
+ * empty (whitespace-only) summary.
+ */
+export function assessEvidenceCompleteness(input: {
+  readonly commits: readonly string[];
+  readonly evidenceRefs?: readonly string[];
+  readonly summary: string;
+}): { readonly hasNoEvidence: boolean; readonly missing: readonly string[] } {
+  const missing: string[] = [];
+  if (input.commits.length === 0) missing.push('commits');
+  if ((input.evidenceRefs?.length ?? 0) === 0) missing.push('evidenceRefs');
+  if (input.summary.trim().length === 0) missing.push('summary');
+  return { hasNoEvidence: missing.length === 3, missing };
 }
 
 /**
@@ -353,6 +383,19 @@ async function isWorkingTreeClean(worktreePath: string): Promise<boolean> {
   return (await gitExec(worktreePath, ['status', '--porcelain'])).trim().length === 0;
 }
 
+/**
+ * Detects the git push rejections caused by a remote branch that advanced
+ * beyond the local worktree (concurrent writers). Force-push is never an
+ * option: the branch must integrate the remote first.
+ */
+export function isNonFastForwardRejection(stderr: string): boolean {
+  return (
+    /\[rejected\].*\(non-fast-forward\)/i.test(stderr) ||
+    /\[rejected\].*\(fetch first\)/i.test(stderr) ||
+    /updates were rejected because the tip of your current branch is behind/i.test(stderr)
+  );
+}
+
 async function pushBranch(
   worktreePath: string,
   remote: string,
@@ -369,7 +412,37 @@ async function pushBranch(
     environment['GIT_CONFIG_VALUE_0'] =
       `AUTHORIZATION: basic ${Buffer.from(`x-access-token:${token}`).toString('base64')}`;
   }
-  await gitExec(worktreePath, ['push', remote, `HEAD:refs/heads/${branch}`], environment);
+  const pushArgs = ['push', remote, `HEAD:refs/heads/${branch}`];
+  let result = await gitExecRaw(worktreePath, pushArgs, environment);
+  if (result.exitCode === 0) return;
+
+  // Concurrent-writer recovery (#17): integrate the remote branch with an
+  // ordinary merge and retry once. Conflicts are surfaced loudly; a force-push
+  // is deliberately impossible through this path.
+  if (isNonFastForwardRejection(result.stderr)) {
+    const fetch = await gitExecRaw(worktreePath, ['fetch', remote, branch], environment);
+    if (fetch.exitCode !== 0) {
+      throw new Error(
+        `git fetch ${remote} ${branch} failed while resolving a non-fast-forward push: ${fetch.stderr.trim()}`,
+      );
+    }
+    const merge = await gitExecRaw(worktreePath, ['merge', 'FETCH_HEAD']);
+    if (merge.exitCode !== 0) {
+      await gitExecRaw(worktreePath, ['merge', '--abort']).catch(() => undefined);
+      throw new Error(
+        'Remote branch advanced with concurrent commits and merging it produced conflicts. ' +
+          'Resolve the integration manually in the task worktree — force-push is disabled.',
+      );
+    }
+    result = await gitExecRaw(worktreePath, pushArgs, environment);
+    if (result.exitCode !== 0) {
+      throw new Error(
+        `git push exited ${String(result.exitCode)} after integration: ${result.stderr.trim()}`,
+      );
+    }
+    return;
+  }
+  throw new Error(`git push exited ${String(result.exitCode)}: ${result.stderr.trim()}`);
 }
 
 async function getCurrentBranch(worktreePath: string): Promise<string> {

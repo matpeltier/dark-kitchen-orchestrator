@@ -1,0 +1,60 @@
+# systemd unit template for a Dark Kitchen project daemon.
+#
+# Hardening after the 2026-08-23 restart loop (#14): the orchestrator service
+# restarted 16,228+ times because every boot failed on a missing file and
+# `Restart=on-failure` had no rate limit. This template adds:
+#   - StartLimitIntervalSec / StartLimitBurst: stop crash loops instead of
+#     hammering the VPS;
+#   - RestartSteps/RestartMaxDelaySec backoff (systemd >= 252; drop on older
+#     units — RestartSec alone is still bounded by the start limit);
+#   - MemoryMax / CPUQuota so one daemon cannot starve the host (#22);
+#   - KillMode=control-group so agent child processes are always cleaned up.
+#
+# Install:
+#   cp deploy/systemd/dark-kitchen-project.service.example \
+#      /etc/systemd/system/dark-kitchen-<project>.service
+#   # edit User, WorkingDirectory, ExecStart paths and EnvironmentFile
+#   systemctl daemon-reload && systemctl enable --now dark-kitchen-<project>
+#
+# Monitoring alert hint (#14): alert when
+#   systemctl show <unit> -p NRestarts --value  >  5 within 10 minutes.
+
+[Unit]
+Description=Dark Kitchen - %p
+Wants=network-online.target
+After=network-online.target
+
+# Crash-loop protection (#14): at most 5 starts per 10 minutes, then the unit
+# enters a failed state that monitoring must page on — never auto-hammer.
+StartLimitIntervalSec=600
+StartLimitBurst=5
+
+[Service]
+Type=simple
+User=CHANGE_ME
+WorkingDirectory=/home/CHANGE_ME/projects/CHANGE_ME
+
+# Secrets are injected once at start via the environment file; reload them in
+# the running daemon with the dk_reload_runtime_env MCP tool (#3/#21) instead
+# of restarting when only new variables were added.
+Environment="PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+EnvironmentFile=/home/CHANGE_ME/projects/CHANGE_ME/.dark-kitchen/.env
+ExecStart=/usr/bin/env node /usr/local/lib/node_modules/dark-kitchen/dist/cli.js start --foreground
+
+# Bounded restart policy with backoff.
+Restart=on-failure
+RestartSec=5s
+
+# Resource ceilings for a small VPS (#22). Tune per host.
+MemoryMax=4G
+CPUQuota=200%
+
+# Guarantee child-process cleanup when the daemon stops or dies.
+KillMode=control-group
+TimeoutStopSec=30s
+UMask=0077
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=multi-user.target

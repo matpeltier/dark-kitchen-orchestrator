@@ -11,10 +11,22 @@ export interface TrackerGraphResult {
   readonly dependencies: readonly unknown[];
 }
 
+export interface RuntimeEnvReloadReport {
+  readonly sourcePath: string;
+  readonly loadedNames: readonly string[];
+  readonly skippedExistingNames: readonly string[];
+}
+
 export interface TrackerControlService {
   getGraph(projectId: string): Promise<TrackerGraphResult>;
   listComments(taskId: string): Promise<readonly unknown[]>;
   setAutonomousApproval(taskId: string, approved: boolean): Promise<unknown>;
+  /**
+   * Optional tracker-side normalization of the canonical dk:* state label for
+   * one task (#19): removes every stale dk:* state label and writes the single
+   * label implied by the task's current status.
+   */
+  normalizeLabels?(taskId: string): Promise<unknown>;
 }
 
 export type ConfigEntitySection =

@@ -15,7 +15,7 @@
 
 import { execSync, spawnSync } from 'node:child_process';
 import { existsSync } from 'node:fs';
-import { mkdir, writeFile, readFile } from 'node:fs/promises';
+import { copyFile, mkdir, writeFile, readFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { createInterface } from 'node:readline/promises';
 import { stringify as yamlStringify } from 'yaml';
@@ -67,13 +67,31 @@ export async function runSetup(projectRoot: string): Promise<void> {
     const configDir = join(projectRoot, '.dark-kitchen');
     const configPath = join(configDir, 'config.yaml');
     if (existsSync(configPath)) {
-      const overwrite = await rl.question(
-        '\n.dark-kitchen/config.yaml already exists. Overwrite? [y/N] ',
-      );
+      // Non-destructive init (#1): never overwrite silently, never run when no
+      // human can confirm, and always back up what is about to be replaced.
+      const explicitOverwrite = process.env['DK_SETUP_OVERWRITE'] === '1';
+      if (!process.stdin.isTTY && !explicitOverwrite) {
+        printErr('.dark-kitchen/config.yaml already exists.');
+        printErr(
+          'Refusing to overwrite in a non-interactive session. ' +
+            'Run `dk doctor` to verify, or set DK_SETUP_OVERWRITE=1 to confirm.',
+        );
+        return;
+      }
+      let overwrite: string;
+      if (explicitOverwrite) {
+        overwrite = 'y';
+        print('DK_SETUP_OVERWRITE=1 — proceeding with the existing-config backup below.');
+      } else {
+        overwrite = await rl.question(
+          '\n.dark-kitchen/config.yaml already exists. Overwrite? [y/N] ',
+        );
+      }
       if (overwrite.toLowerCase() !== 'y') {
         print('Skipping config. Run `dk doctor` to verify your setup.');
         return;
       }
+      await backupExistingConfig(projectRoot);
     }
 
     // ── 5. Interactive config ────────────────────────────────────────────────
@@ -256,6 +274,30 @@ function hasCompatibleAcpx(): boolean {
   if (result.status !== 0) return false;
   const version = `${result.stdout ?? ''}${result.stderr ?? ''}`.match(/\b(\d+)\.(\d+)\.(\d+)\b/u);
   return version?.[1] === '0' && version[2] === '13' && Number(version[3]) >= 1;
+}
+
+/**
+ * Atomically backs up the existing Dark Kitchen local configuration before an
+ * explicit overwrite (#1). Secrets (.env) are copied with their permissions
+ * intact; nothing is deleted.
+ */
+export async function backupExistingConfig(projectRoot: string): Promise<readonly string[]> {
+  const configDir = join(projectRoot, '.dark-kitchen');
+  const stamp = new Date().toISOString().replace(/[:.]/gu, '-');
+  const backupDir = join(configDir, `backup-${stamp}`);
+  await mkdir(backupDir, { recursive: true });
+  const backedUp: string[] = [];
+  for (const name of ['config.yaml', '.env']) {
+    const source = join(configDir, name);
+    try {
+      await copyFile(source, join(backupDir, name));
+      backedUp.push(name);
+    } catch {
+      // Absent file — nothing to back up.
+    }
+  }
+  print(`✓ Existing configuration backed up to ${backupDir}`);
+  return backedUp;
 }
 
 function print(msg: string): void {

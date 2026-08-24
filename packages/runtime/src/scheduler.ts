@@ -225,6 +225,82 @@ export class RunSupervisor {
     this.manuallyPaused.add(taskId);
   }
 
+  /**
+   * Drop every scheduler bookkeeping entry for a task (active run, completed
+   * marker, paused marker) WITHOUT pausing it and without touching the
+   * tracker. This separates "forget runtime bookkeeping" — the right operation
+   * when a ghost entry blocks a slot for an already-finished task — from
+   * "block the task in the tracker", which is a deliberate human decision.
+   */
+  public forgetBookkeeping(taskId: TaskId): void {
+    this.activeRuns.delete(taskId);
+    this.completedTasks.delete(taskId);
+    this.manuallyPaused.delete(taskId);
+  }
+
+  /**
+   * Reconcile scheduler bookkeeping against durable store reality.
+   *
+   * Ghost `activeRuns` entries (runs that are terminal in the store, or runs
+   * with no active agent session left) occupy concurrency slots forever and
+   * silently stop all scheduling. This drops every active-run entry whose run
+   * record is missing/terminal/interrupted, or whose non-terminal run has no
+   * active session and has not been updated within `staleGraceMs` — the grace
+   * window protects runs still in their setup phase before the first agent
+   * session exists. Completed/paused markers and the tracker stay untouched.
+   */
+  public async reconcileWithStore(
+    store: {
+      getRun(runId: RunId): Promise<
+        | {
+            readonly state: string;
+            readonly updatedAt?: string;
+          }
+        | undefined
+      >;
+      listAgentSessions(): Promise<
+        readonly {
+          readonly runId: RunId;
+          readonly state: string;
+        }[]
+      >;
+    },
+    options?: { readonly staleGraceMs?: number },
+  ): Promise<readonly TaskId[]> {
+    const staleGraceMs = options?.staleGraceMs ?? DEFAULT_RECONCILE_GRACE_MS;
+    const sessions = await store.listAgentSessions();
+    const activeSessionsByRun = new Set(
+      sessions
+        .filter((session) => isAgentSessionActive(session.state))
+        .map((session) => session.runId),
+    );
+    const now = Date.now();
+    const dropped: TaskId[] = [];
+    for (const [taskId, runId] of [...this.activeRuns.entries()]) {
+      let run: { readonly state: string; readonly updatedAt?: string } | undefined;
+      try {
+        run = await store.getRun(runId);
+      } catch {
+        continue; // Store outage must never corrupt scheduler state.
+      }
+      if (run === undefined || isTerminalRunState(run.state) || run.state === 'interrupted') {
+        this.activeRuns.delete(taskId);
+        dropped.push(taskId);
+        continue;
+      }
+      if (activeSessionsByRun.has(runId)) continue;
+      // Non-terminal run without any active session: give it the grace window
+      // to spawn one (setup, capability checks, worktree allocation).
+      const updatedAtMs = run.updatedAt === undefined ? Number.NaN : Date.parse(run.updatedAt);
+      if (Number.isFinite(updatedAtMs) && now - updatedAtMs < staleGraceMs) {
+        continue;
+      }
+      this.activeRuns.delete(taskId);
+      dropped.push(taskId);
+    }
+    return dropped;
+  }
+
   /** Retry a completed/failed/paused task: clears all bookkeeping, scheduler will re-run it. */
   public retryTask(taskId: TaskId): void {
     this.activeRuns.delete(taskId);
@@ -268,4 +344,72 @@ export class RunSupervisor {
     this.completedTasks.delete(taskId);
     this.manuallyPaused.add(taskId);
   }
+}
+
+const DEFAULT_RECONCILE_GRACE_MS = 10 * 60 * 1000;
+
+function isAgentSessionActive(state: string): boolean {
+  return state === 'starting' || state === 'running' || state === 'waiting' || state === 'blocked';
+}
+
+function isTerminalRunState(state: string): boolean {
+  return state === 'completed' || state === 'failed' || state === 'stopped';
+}
+
+export type TaskReadinessEligibility = 'ready' | 'exploratory-only' | 'blocked';
+
+export interface TaskReadinessInput {
+  readonly status: string;
+  readonly labels?: readonly string[];
+}
+
+export interface TaskReadinessBlocker {
+  readonly taskId: TaskId;
+  readonly status: string;
+}
+
+export interface TaskReadinessVerdict {
+  /**
+   * `ready` — structurally and semantically eligible for a validation run.
+   * `exploratory-only` — prerequisites are unmet but the task carries the
+   * explicit exploratory label; any run must NOT claim primary-target
+   * validation. `blocked` — not eligible; the reasons explain why.
+   */
+  readonly eligibility: TaskReadinessEligibility;
+  readonly reasons: readonly string[];
+}
+
+/** Label that marks a task as explicitly authorized for exploratory work only. */
+export const EXPLORATORY_READY_LABEL = 'dk:exploratory';
+
+/**
+ * Typed readiness gate (#32/#20): structural readiness (status + completed
+ * blockers) alone must not make an issue with unmet written prerequisites
+ * indistinguishable from a genuinely eligible one. A task may still run when a
+ * human marked it exploratory, but the verdict says so explicitly so neither
+ * the scheduler nor downstream automation can mistake it for validated work.
+ */
+export function evaluateTaskReadiness(
+  task: TaskReadinessInput,
+  blockers: readonly TaskReadinessBlocker[],
+): TaskReadinessVerdict {
+  const reasons: string[] = [];
+  if (task.status !== 'ready') {
+    reasons.push(`Task status is "${task.status}", not "ready".`);
+  }
+  const unsatisfied = blockers.filter((blocker) => blocker.status !== 'completed');
+  for (const blocker of unsatisfied) {
+    reasons.push(`Blocked by ${String(blocker.taskId)} (status "${blocker.status}").`);
+  }
+
+  if (reasons.length === 0) return { eligibility: 'ready', reasons: [] };
+
+  const labels = new Set(task.labels ?? []);
+  if (labels.has(EXPLORATORY_READY_LABEL)) {
+    return {
+      eligibility: 'exploratory-only',
+      reasons: [...reasons, 'Exploratory label present: runs must not claim primary validation.'],
+    };
+  }
+  return { eligibility: 'blocked', reasons };
 }
