@@ -14,6 +14,7 @@
     { "path": "../tracker" },
     { "path": "../scm" },
     { "path": "../runtime" },
-    { "path": "../channels" }
+    { "path": "../channels" },
+    { "path": "../verification" }
   ]
 }

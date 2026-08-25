@@ -11,7 +11,7 @@ produced. The pipeline lives in [.github/workflows/release.yml](../.github/workf
 3. The Release workflow triggers on that change, validates the repository,
    packs the CLI tarball, smoke-tests it in a clean npm project, and publishes
    it with provenance. Already-published versions are skipped by integrity
-   comparison; a version published with *different* content hard-fails and
+   comparison; a version published with _different_ content hard-fails and
    asks for a bump.
 
 No tag is required. Container image tags and the GitHub Release object are
@@ -37,12 +37,12 @@ The tag must equal the CLI package version or the run fails fast. On success:
 
 ## Requirements and failure modes
 
-| Symptom | Cause / fix |
-| --- | --- |
-| `Repository secret NPM_TOKEN is not set` | Add an npm **automation** token with publish rights on `dark-kitchen` as the repository secret `NPM_TOKEN`. Nothing publishes without it — this check fails before any registry call. |
-| `already published with a DIFFERENT integrity` | The same version was previously published from different content. Bump the version; never reuse a released number. |
-| Provenance error | Publishing uses `--provenance`; it requires the workflow's `id-token: write` (already configured) and an npmjs.com account with provenance enabled. |
-| `Only stable vMAJOR.MINOR.PATCH release tags are supported` | Prerelease suffixes (`-beta`, …) are not supported by this pipeline. |
+| Symptom                                                     | Cause / fix                                                                                                                                                                           |
+| ----------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `Repository secret NPM_TOKEN is not set`                    | Add an npm **automation** token with publish rights on `dark-kitchen` as the repository secret `NPM_TOKEN`. Nothing publishes without it — this check fails before any registry call. |
+| `already published with a DIFFERENT integrity`              | The same version was previously published from different content. Bump the version; never reuse a released number.                                                                    |
+| Provenance error                                            | Publishing uses `--provenance`; it requires the workflow's `id-token: write` (already configured) and an npmjs.com account with provenance enabled.                                   |
+| `Only stable vMAJOR.MINOR.PATCH release tags are supported` | Prerelease suffixes (`-beta`, …) are not supported by this pipeline.                                                                                                                  |
 
 `npm audit` runs non-blocking in both CI and Release: newly disclosed
 transitive advisories annotate the run instead of wedging releases. Review the
