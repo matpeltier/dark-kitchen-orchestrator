@@ -862,3 +862,154 @@ describe('NativeHarnessAdapter safe one-shot boundary', () => {
     ).toThrow(UnsupportedCapabilityError);
   });
 });
+
+describe('AcpxRuntimeAdapter transient-turn retries (#25/#26)', () => {
+  function failingTurnRuntime(
+    failures: Array<{ message: string }>,
+    onAttempt?: (attempt: number) => void,
+  ): AcpxRuntimeBoundary {
+    let attempt = 0;
+    return {
+      async ensureSession(input) {
+        return { sessionKey: input.sessionKey, backend: 'fake', runtimeSessionName: 'fake' };
+      },
+      startTurn() {
+        attempt += 1;
+        onAttempt?.(attempt);
+        const failure = failures[attempt - 1];
+        if (failure) {
+          return {
+            events: {
+              async *[Symbol.asyncIterator]() {
+                yield { type: 'error' as const, message: failure.message };
+              },
+            },
+            result: Promise.resolve({
+              status: 'failed' as const,
+              error: { message: failure.message },
+            }),
+            async cancel() {},
+          };
+        }
+        return {
+          events: {
+            async *[Symbol.asyncIterator]() {
+              yield { type: 'text_delta' as const, text: 'recovered-output' };
+            },
+          },
+          result: Promise.resolve({ status: 'completed' as const }),
+          async cancel() {},
+        };
+      },
+    };
+  }
+
+  it('retries a clean rate-limited turn and completes when the provider recovers', async () => {
+    const attempts: number[] = [];
+    const adapter = new AcpxRuntimeAdapter({
+      id: 'retry-acpx',
+      runtimeFactory: async () =>
+        failingTurnRuntime(
+          [
+            { message: '[Stealth] stealth/ox-alpha is temporarily rate-limited upstream' },
+            { message: 'Service Unavailable' },
+          ],
+          (attempt) => attempts.push(attempt),
+        ),
+      turnTimeoutMs: 5_000,
+      promptRetries: 3,
+      retryBackoffBaseMs: 1,
+    });
+    const session = await adapter.startSession({
+      runId: createRunId('retry-run'),
+      taskId: createTaskId('retry-task'),
+      workspaceId: createWorkspaceId(process.cwd()),
+      profile: { managed: true, id: 'codex', kind: 'codex' },
+      prompt: 'work',
+    });
+    const final = await new Promise<{ state: string; output?: string }>((resolve) => {
+      adapter.subscribe(session.id, (event) => {
+        if (event.state === 'completed' || event.state === 'failed') resolve(event);
+      });
+    });
+    expect(attempts).toEqual([1, 2, 3]);
+    expect(final.state).toBe('completed');
+    expect(final.output).toBe('recovered-output');
+  });
+
+  it('never replays a turn that already streamed output', async () => {
+    const attempts: number[] = [];
+    let streamed = false;
+    const adapter = new AcpxRuntimeAdapter({
+      id: 'no-replay-acpx',
+      runtimeFactory: async () => ({
+        async ensureSession(input) {
+          return { sessionKey: input.sessionKey, backend: 'fake', runtimeSessionName: 'fake' };
+        },
+        startTurn() {
+          attempts.push(attempts.length + 1);
+          return {
+            events: {
+              async *[Symbol.asyncIterator]() {
+                if (!streamed) {
+                  streamed = true;
+                  yield { type: 'text_delta' as const, text: 'partial work happened' };
+                }
+                yield { type: 'error' as const, message: 'Service Unavailable' };
+              },
+            },
+            result: Promise.resolve({
+              status: 'failed' as const,
+              error: { message: 'Service Unavailable' },
+            }),
+            async cancel() {},
+          };
+        },
+      }),
+      turnTimeoutMs: 5_000,
+      promptRetries: 3,
+      retryBackoffBaseMs: 1,
+    });
+    const session = await adapter.startSession({
+      runId: createRunId('noreplay-run'),
+      taskId: createTaskId('noreplay-task'),
+      workspaceId: createWorkspaceId(process.cwd()),
+      profile: { managed: true, id: 'codex', kind: 'codex' },
+      prompt: 'work',
+    });
+    const final = await new Promise<{ state: string }>((resolve) => {
+      adapter.subscribe(session.id, (event) => {
+        if (event.state === 'completed' || event.state === 'failed') resolve(event);
+      });
+    });
+    expect(attempts).toEqual([1]);
+    expect(final.state).toBe('failed');
+  });
+
+  it('does not retry quota errors (failover owns provider switches)', async () => {
+    const attempts: number[] = [];
+    const adapter = new AcpxRuntimeAdapter({
+      id: 'quota-acpx',
+      runtimeFactory: async () =>
+        failingTurnRuntime([{ message: 'Insufficient balance for workspace' }], (attempt) =>
+          attempts.push(attempt),
+        ),
+      turnTimeoutMs: 5_000,
+      promptRetries: 2,
+      retryBackoffBaseMs: 1,
+    });
+    const session = await adapter.startSession({
+      runId: createRunId('quota-run'),
+      taskId: createTaskId('quota-task'),
+      workspaceId: createWorkspaceId(process.cwd()),
+      profile: { managed: true, id: 'codex', kind: 'codex' },
+      prompt: 'work',
+    });
+    await new Promise((resolve) => {
+      adapter.subscribe(session.id, (event) => {
+        if (event.state === 'completed' || event.state === 'failed') resolve(undefined);
+      });
+    });
+    expect(attempts).toEqual([1]);
+  });
+});

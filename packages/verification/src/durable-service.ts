@@ -24,6 +24,19 @@ interface VerificationStateFile {
 }
 
 /**
+ * Terminal configuration error (#33): the task asks for a verification profile
+ * that Dark Kitchen cannot satisfy because nothing is configured (or the task
+ * declares no profile at all). This must surface as a configuration problem,
+ * never as an agent failure that triggers automatic retries.
+ */
+export class VerificationUnconfiguredError extends Error {
+  public constructor(message: string) {
+    super(message);
+    this.name = 'VerificationUnconfiguredError';
+  }
+}
+
+/**
  * Durable verification control-plane service.
  *
  * Provider execution remains outside this boundary. Verifiers record their
@@ -93,7 +106,11 @@ export class DurableVerificationService {
     const inspected = await this.inspectTaskRequirements(input.taskId);
     const profileId = input.profileId ?? inspected.requirements[0]?.profileId;
     if (!profileId) {
-      throw new Error(`Task ${input.taskId} has no verification profile requirement.`);
+      throw new VerificationUnconfiguredError(
+        `Task ${input.taskId} declares no "## Verification / Profile:" requirement and no ` +
+          'profileId was provided. Configure a verification profile or add one to the task body; ' +
+          'this is a terminal configuration error, not an agent failure — do not retry.',
+      );
     }
     this.requireProfile(profileId);
 
@@ -190,7 +207,12 @@ export class DurableVerificationService {
 
   private requireProfile(profileId: string): VerificationProfile {
     const profile = this.profiles.find((candidate) => candidate.id === profileId);
-    if (!profile) throw new Error(`Verification profile ${profileId} is not configured.`);
+    if (!profile) {
+      throw new VerificationUnconfiguredError(
+        `Verification profile "${profileId}" is not configured in .dark-kitchen/config.yaml. ` +
+          'Add it under verificationProfiles; this is a terminal configuration error, not an agent failure.',
+      );
+    }
     return profile;
   }
 

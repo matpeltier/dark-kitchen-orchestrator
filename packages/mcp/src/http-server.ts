@@ -69,6 +69,21 @@ export async function startMcpHttpServer(
           sendJsonError(res, 401, 'Unauthorized');
           return;
         }
+        // Explicit content negotiation (#16): the Streamable HTTP transport
+        // only answers `Accept: application/json, text/event-stream`. Reject
+        // anything else with an actionable message instead of the SDK's terse
+        // 406 — checked after authorization so negotiation details are never
+        // leaked to unauthenticated callers.
+        const accept = req.headers.accept ?? '';
+        if (req.method === 'POST' && !isAcceptableMcpAccept(accept)) {
+          res.setHeader('Accept', 'application/json, text/event-stream');
+          sendJsonError(
+            res,
+            406,
+            'Unsupported Accept header. Dark Kitchen MCP requires "Accept: application/json, text/event-stream" and replies with a JSON-RPC payload (SSE-framed for streaming responses). Decode the SSE envelope before parsing JSON-RPC.',
+          );
+          return;
+        }
         readRequestBody(req, options.maxRequestBodyBytes ?? 16 * 1024 * 1024)
           .then((body) => handleOneRequest(ctx, req, res, body))
           .catch((error: unknown) => {
@@ -179,6 +194,15 @@ function isLoopback(host: string): boolean {
     normalized === '::1' ||
     normalized === '[::1]'
   );
+}
+
+/** Streamable HTTP requires both JSON and SSE to be acceptable. */
+export function isAcceptableMcpAccept(acceptHeader: string): boolean {
+  const mediaTypes = acceptHeader
+    .split(',')
+    .map((entry) => entry.split(';')[0]?.trim().toLowerCase() ?? '')
+    .filter(Boolean);
+  return mediaTypes.includes('application/json') && mediaTypes.includes('text/event-stream');
 }
 
 function readRequestBody(request: IncomingMessage, maxBytes: number): Promise<unknown> {

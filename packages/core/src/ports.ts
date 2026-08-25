@@ -258,6 +258,8 @@ export interface RuntimeStore {
     type?: string;
     limit?: number;
     afterSeq?: number;
+    /** Sort direction over the append sequence. Defaults to 'asc' (oldest first). */
+    order?: 'asc' | 'desc';
   }): Promise<DomainEvent[]>;
   getDiagnostics(): {
     schemaVersion: number;

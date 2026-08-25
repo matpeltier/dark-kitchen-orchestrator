@@ -67,6 +67,12 @@ export interface WorkflowOutcome {
   readonly noCodeOutcome?: boolean;
   /** Structured failure classification for unsuccessful outcomes. */
   readonly failureKind?: import('@dark-kitchen/core').FailureKind;
+  /**
+   * True when the workflow reported success but produced no commits, no
+   * evidence artifacts and no summary — a `completed_without_evidence` end
+   * state that must not close the task or start the PR lifecycle (#29).
+   */
+  readonly completedWithoutEvidence?: boolean;
   /** Journal file path, deleted once the task completes (enables fresh re-runs). */
   readonly journalPath?: string;
 }
@@ -196,6 +202,19 @@ export class DaemonLoop {
     if (!this.running) return;
 
     try {
+      // Ghost-run reconciliation (#5/#13): drop active bookkeeping entries
+      // whose runs are terminal (or session-less) in the durable store before
+      // computing available slots, so finished tasks can never wedge the
+      // scheduler at maxParallelTasks.
+      if (this.deps.store) {
+        const dropped = await this.deps.supervisor.reconcileWithStore(this.deps.store);
+        for (const taskId of dropped) {
+          process.stderr.write(
+            `[DaemonLoop] reconcile: dropped ghost active run for ${String(taskId)}\n`,
+          );
+        }
+      }
+
       const { tasks, dependencies } = await this.deps.getTaskGraph();
       const newTaskIds = await this.deps.supervisor.tick(tasks, dependencies);
 
@@ -250,6 +269,26 @@ export class DaemonLoop {
 
     try {
       const outcome = await this.deps.runWorkflowForTask(task, runId);
+
+      // completed_without_evidence (#29): the workflow claims success but
+      // there is nothing verifiable — no commits, no evidence, no summary.
+      // Keep the task paused and open a dedicated intervention instead of
+      // closing it or starting the PR lifecycle on an empty run.
+      if (outcome.completedWithoutEvidence) {
+        await this.deps.interventionService.create({
+          scope: 'task',
+          targetId: taskId,
+          kind: 'agent-failure',
+          summary:
+            `completed_without_evidence: run ${String(runId)} finished without commits, ` +
+            'evidence artifacts, or a summary. The task stays paused; retry only after ' +
+            "verifying the agent's environment (worktree, canonical data, credentials).",
+          deduplicationKey: `completed-without-evidence:${taskId}:${executionId}`,
+        });
+        this.deps.supervisor.failTask(taskId);
+        this.deps.supervisor.pauseTask(taskId);
+        return;
+      }
 
       if (!outcome.success) {
         await this.deps.interventionService.create({

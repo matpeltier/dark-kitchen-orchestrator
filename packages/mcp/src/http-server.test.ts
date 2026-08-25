@@ -71,16 +71,23 @@ describe('MCP Streamable HTTP security boundary', () => {
     });
     expect(browser.status).toBe(403);
 
+    // A naive client without the required Accept header gets an actionable
+    // 406 instead of the SDK's terse rejection (#16).
+    const naive = await fetch(running.url, { method: 'POST', headers, body: '{}' });
+    expect(naive.status).toBe(406);
+    expect(await naive.text()).toContain('application/json, text/event-stream');
+
+    const accept = { Accept: 'application/json, text/event-stream' };
     const malformed = await fetch(running.url, {
       method: 'POST',
-      headers,
+      headers: { ...headers, ...accept },
       body: '{not-json',
     });
     expect(malformed.status).toBe(400);
 
     const oversized = await fetch(running.url, {
       method: 'POST',
-      headers,
+      headers: { ...headers, ...accept },
       body: JSON.stringify({ payload: 'x'.repeat(100) }),
     });
     expect(oversized.status).toBe(413);

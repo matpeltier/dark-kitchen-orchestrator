@@ -134,8 +134,29 @@ export type AgentSessionTranscriptEvent = TypedDomainEvent<
     readonly taskId?: TaskId;
     readonly runId?: RunId;
     readonly state: string;
+    /** Distinguishes streaming output from turn completion and session finalization. */
+    readonly kind?: 'output' | 'turn-completed' | 'error' | 'session-finalized';
     readonly output?: string;
     readonly error?: string;
+  }
+>;
+
+/**
+ * Durable acknowledgement for asynchronous MCP control operations. A dispatched
+ * record is written before any slow harness work starts so clients always have
+ * a queryable operation id (`operationId`) even when the HTTP round-trip times
+ * out; completion/failure updates follow as separate events with the same
+ * operation id.
+ */
+export type AgentOperationEvent = TypedDomainEvent<
+  'agent.operation',
+  {
+    readonly operationId: string;
+    readonly tool: string;
+    readonly status: 'dispatched' | 'completed' | 'failed';
+    readonly sessionId?: string;
+    readonly error?: string;
+    readonly resultSummary?: string;
   }
 >;
 
@@ -181,6 +202,7 @@ export type DomainEvent =
   | InterventionStateChangedEvent
   | TaskLifecycleEvent
   | AgentSessionTranscriptEvent
+  | AgentOperationEvent
   | PullRequestStateChangedEvent
   | CheckStateChangedEvent
   | ConfigurationChangedEvent;

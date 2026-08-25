@@ -290,6 +290,8 @@ dark-kitchen mcp
 - [Human interventions and messaging edge cases](docs/interventions.md)
 - [MCP tools and safe PM sequence](docs/mcp.md)
 - [Troubleshooting](docs/troubleshooting.md)
+- [Releasing: automatic npm publish, tags, and images](docs/releasing.md)
+- [Operational hardening and incident playbook](docs/operations-hardening.md)
 - [Changelog and known limitations](CHANGELOG.md)
 - [Contributing](CONTRIBUTING.md), [security](SECURITY.md), and [code of conduct](CODE_OF_CONDUCT.md)
 

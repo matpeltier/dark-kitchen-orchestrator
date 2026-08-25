@@ -21,7 +21,7 @@ import { mkdir, readFile, writeFile, rm } from 'node:fs/promises';
 import { join, resolve, sep } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { randomUUID } from 'node:crypto';
-import { createEventId } from '@dark-kitchen/core';
+import { createEventId, createRunId } from '@dark-kitchen/core';
 import { controlArgument, defineProcess, executeProcess } from '@dark-kitchen/process-execution';
 import { SqliteRuntimeStore } from '@dark-kitchen/runtime-store-sqlite';
 import {
@@ -32,6 +32,7 @@ import {
   executeWorkflow,
   ADEBridge,
   SseDashboardAdapter,
+  runIdForTask,
 } from '@dark-kitchen/runtime';
 import { ChannelGateway, UnifiedChannelTransport, interventionCode } from '@dark-kitchen/channels';
 import type { UnifiedChannelConfig } from '@dark-kitchen/channels';
@@ -43,6 +44,7 @@ import { CapabilityService } from '@dark-kitchen/capabilities';
 import {
   DurableVerificationService,
   parseVerificationRequirements,
+  VerificationUnconfiguredError,
 } from '@dark-kitchen/verification';
 
 export interface DaemonOptions {
@@ -351,6 +353,20 @@ export class DarkKitchenDaemon {
           listComments: async (taskId: string) => tracker.listComments(createTaskId(taskId)),
           setAutonomousApproval: async (taskId: string, approved: boolean) =>
             tracker.setAutonomousApproval(createTaskId(taskId), approved),
+          // Label normalization (#19) is GitHub-specific today; other
+          // trackers simply do not expose the capability.
+          ...(typeof (tracker as { normalizeLabels?: unknown }).normalizeLabels === 'function'
+            ? {
+                normalizeLabels: async (taskId: string) =>
+                  (
+                    tracker as unknown as {
+                      normalizeLabels: (
+                        taskId: import('@dark-kitchen/core').TaskId,
+                      ) => Promise<unknown>;
+                    }
+                  ).normalizeLabels(createTaskId(taskId)),
+              }
+            : {}),
         }
       : undefined;
 
@@ -379,7 +395,11 @@ export class DarkKitchenDaemon {
           : {}),
       },
       async (taskId: import('@dark-kitchen/core').TaskId) => {
-        return `run-${taskId}-${Date.now()}` as import('@dark-kitchen/core').RunId;
+        // Deterministic run id — MUST match DaemonLoop.runTask so supervisor
+        // bookkeeping, the durable store, and reconcileWithStore all agree on
+        // one identity per task run (a placeholder id here would make every
+        // active entry look like a ghost to store reconciliation).
+        return createRunId(runIdForTask(taskId));
       },
       {
         promoteToReady: async (taskId: import('@dark-kitchen/core').TaskId) => {
@@ -444,6 +464,22 @@ export class DarkKitchenDaemon {
           ...(trackerControls ? { trackerControls } : {}),
           capabilities: capabilityService,
           verification: verificationService,
+          runtimeEnv: {
+            reload: async () => {
+              const { reloadRuntimeEnv } = await import('./env-reload.js');
+              return reloadRuntimeEnv(join(this.options.projectRoot, '.dark-kitchen', '.env'));
+            },
+          },
+          processMetrics: () => ({
+            pid: process.pid,
+            uptimeSeconds: Math.round(process.uptime()),
+            rssBytes: process.memoryUsage().rss,
+            heapUsedBytes: process.memoryUsage().heapUsed,
+            cpuUserMicros: process.cpuUsage().user,
+            cpuSystemMicros: process.cpuUsage().system,
+            activeRuns: supervisor.getActiveRuns().size,
+            pausedTasks: supervisor.getPausedTasks().size,
+          }),
         },
         {
           port: parseInt(process.env['DK_MCP_PORT'] ?? '18801', 10),
@@ -550,8 +586,8 @@ export class DarkKitchenDaemon {
                 (profile) => profile.id === verificationProfileId,
               );
               if (verificationProfileId && !verificationProfile) {
-                throw new Error(
-                  `Task requests unconfigured verification profile ${verificationProfileId}.`,
+                throw new VerificationUnconfiguredError(
+                  `Task requests verification profile "${verificationProfileId}" but it is not configured in .dark-kitchen/config.yaml (verificationProfiles). This is a terminal configuration error — fix the configuration instead of retrying.`,
                 );
               }
               const capabilityStates: unknown[] = [];
@@ -765,6 +801,22 @@ export class DarkKitchenDaemon {
                 },
               );
               for (const proof of output.verificationResults ?? []) {
+                // Provenance gate (#18): a passing verdict without the
+                // artifacts the task explicitly requested is not a pass. It
+                // becomes blocked so the PR lifecycle cannot treat it as
+                // validated ("real") evidence.
+                const requiredEvidence = verificationRequirements[0]?.requestedEvidence ?? [];
+                let proofStatus: 'passed' | 'failed' | 'blocked' = proof.status;
+                // Conservative provenance (#18): a pass must be backed by at
+                // least one artifact per requested evidence category. Zero or
+                // partial evidence keeps the gate blocked.
+                if (
+                  proofStatus === 'passed' &&
+                  requiredEvidence.length > 0 &&
+                  proof.evidenceRefs.length < requiredEvidence.length
+                ) {
+                  proofStatus = 'blocked';
+                }
                 const verificationRun = await verificationService.request({
                   taskId: task.id,
                   profileId: proof.profileId,
@@ -776,21 +828,29 @@ export class DarkKitchenDaemon {
                 if (activeRun.state === 'running') {
                   await verificationService.complete(activeRun.id, {
                     state:
-                      proof.status === 'passed'
+                      proofStatus === 'passed'
                         ? 'passed'
-                        : proof.status === 'failed'
+                        : proofStatus === 'failed'
                           ? 'failed'
                           : 'blocked',
                     criterionResults: [
                       {
                         criterionName: 'workflow-verifier',
                         status:
-                          proof.status === 'passed'
+                          proofStatus === 'passed'
                             ? 'pass'
-                            : proof.status === 'failed'
+                            : proofStatus === 'failed'
                               ? 'fail'
                               : 'blocked',
                         ...(proof.summary ? { message: proof.summary } : {}),
+                        ...(proofStatus === 'blocked' && proof.status === 'passed'
+                          ? {
+                              message:
+                                `Verifier passed with only ${proof.evidenceRefs.length} of ` +
+                                `${requiredEvidence.length} requested evidence artifacts ` +
+                                `(${requiredEvidence.join(', ')}). Provenance unproven.`,
+                            }
+                          : {}),
                         ...(proof.evidenceRefs.length > 0
                           ? {
                               evidence: proof.evidenceRefs.map((artifactRef, index) => ({
@@ -838,6 +898,26 @@ export class DarkKitchenDaemon {
         this.log('info', 'Recovered interrupted runs', recovery);
       }
       this.daemonLoop.start();
+
+      // Stale-session watchdog (#4/#30): sessions whose harness died silently
+      // stay `running` forever otherwise. The lease timeout is enforced by
+      // DefaultAgentControlService; this interval only triggers reconciliation.
+      const stalenessTimer = setInterval(() => {
+        this.agentControls
+          ?.reconcileStaleAgents()
+          .then((result) => {
+            if (result.stalled.length > 0) {
+              this.log('warn', `Reconciled stale agent sessions`, {
+                stalled: result.stalled.length,
+              });
+            }
+          })
+          .catch((err: unknown) => {
+            this.log('warn', `Stale-agent reconciliation failed: ${String(err)}`);
+          });
+      }, 60_000);
+      stalenessTimer.unref?.();
+      this.shutdownCallbacks.push(() => clearInterval(stalenessTimer));
     }
 
     this.running = true;
@@ -1096,6 +1176,30 @@ export class DarkKitchenDaemon {
   }
   public getChannelGateway(): ChannelGateway | undefined {
     return this.channelGateway;
+  }
+
+  private recordSessionFinalized(
+    sessionId: import('@dark-kitchen/core').AgentSessionId,
+    input: {
+      readonly taskId?: string;
+      readonly runId?: string;
+    },
+    finalState: 'completed' | 'failed' | 'stopped',
+  ): void {
+    void this.store
+      ?.appendEvent({
+        id: createEventId(`evt-${randomUUID()}`),
+        type: 'agent-session.transcript',
+        occurredAt: new Date().toISOString(),
+        payload: {
+          agentSessionId: sessionId,
+          ...(input.taskId ? { taskId: input.taskId as import('@dark-kitchen/core').TaskId } : {}),
+          ...(input.runId ? { runId: input.runId as import('@dark-kitchen/core').RunId } : {}),
+          state: finalState,
+          kind: 'session-finalized',
+        },
+      })
+      .catch(() => {});
   }
 
   // ─── Private builders ──────────────────────────────────────────────────────
@@ -1473,7 +1577,9 @@ export class DarkKitchenDaemon {
             session.id as never,
             (event: { state: string; output?: string; error?: unknown }) => {
               // Persist a durable transcript entry so PM clients can explain
-              // what an agent did without terminal access. Best-effort.
+              // what an agent did without terminal access. Best-effort. The
+              // kind field distinguishes streamed output from turn completion
+              // and errors (#10/#11).
               if (event.output !== undefined || event.error !== undefined) {
                 void this.store
                   ?.appendEvent({
@@ -1489,6 +1595,11 @@ export class DarkKitchenDaemon {
                         ? { runId: input.runId as import('@dark-kitchen/core').RunId }
                         : {}),
                       state: event.state,
+                      ...(event.error !== undefined
+                        ? { kind: 'error' as const }
+                        : event.state === 'completed'
+                          ? { kind: 'turn-completed' as const }
+                          : { kind: 'output' as const }),
                       ...(event.output !== undefined
                         ? { output: event.output.slice(0, 16_000) }
                         : {}),
@@ -1500,10 +1611,12 @@ export class DarkKitchenDaemon {
                   .catch(() => {});
               }
               if (event.state === 'completed') {
+                this.recordSessionFinalized(sessionId, input, 'completed');
                 void this.updateSessionState(sessionId, 'completed');
                 settle(() => resolvePromise(event.output ?? ''));
               }
               if (event.state === 'failed') {
+                this.recordSessionFinalized(sessionId, input, 'failed');
                 void this.updateSessionState(sessionId, 'failed');
                 settle(() =>
                   reject(
@@ -1513,6 +1626,7 @@ export class DarkKitchenDaemon {
                 );
               }
               if (event.state === 'cancelled') {
+                this.recordSessionFinalized(sessionId, input, 'stopped');
                 void this.updateSessionState(sessionId, 'stopped');
                 settle(() => reject(new Error('cancelled')));
               }

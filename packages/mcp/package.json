@@ -24,6 +24,7 @@
     "@dark-kitchen/scm": "workspace:*",
     "@dark-kitchen/tracker": "workspace:*",
     "@modelcontextprotocol/sdk": "1.30.0",
-    "zod": "^4.0.0"
+    "zod": "^4.0.0",
+    "@dark-kitchen/verification": "workspace:*"
   }
 }

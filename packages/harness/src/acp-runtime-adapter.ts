@@ -121,6 +121,15 @@ export interface AcpxRuntimeAdapterConfig {
    * Kitchen fails the session instead of hanging forever. Defaults to 2 hours.
    */
   readonly turnTimeoutMs?: number;
+  /**
+   * Bounded retry count for transient provider failures on a turn that has
+   * produced no visible output yet (upstream 5xx/`Service Unavailable`,
+   * rate limits, network errors). Defaults to 2; clamped to [0, 5]. A turn
+   * that already streamed output is never replayed.
+   */
+  readonly promptRetries?: number;
+  /** Base delay for the exponential backoff between turn retries (ms). Default 2000. */
+  readonly retryBackoffBaseMs?: number;
   /** Available MCP endpoints. Only `always` endpoints and the current session selection are injected. */
   readonly mcpServers?: readonly AcpMcpServerConfig[];
   /** Injectable programmatic boundary for compatibility tests/custom hosts. */
@@ -173,6 +182,11 @@ const ACPX_CAPABILITIES: HarnessCapability[] = [
 ];
 
 const DEFAULT_TURN_TIMEOUT_MS = 2 * 60 * 60 * 1000;
+const DEFAULT_PROMPT_RETRIES = 2;
+
+function sleep(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
 
 function buildResourceInstructions(input: StartSessionInput): string | undefined {
   const tools = [...new Set(input.resources?.tools ?? [])];
@@ -627,69 +641,113 @@ export class AcpxRuntimeAdapter implements HarnessRuntime {
     session.activeTurn = turn;
     session.state = 'running';
 
-    // Stream machine-readable events, then settle from the typed turn result.
-    let outputBuffer = '';
     try {
-      for await (const event of turn.events) {
-        if (
-          event.type === 'text_delta' &&
-          event.text &&
-          event.stream !== 'thought' &&
-          event.tag !== 'agent_thought_chunk'
-        ) {
-          outputBuffer += event.text;
-          this.emit(sessionId, { sessionId, state: 'running', output: event.text });
-        } else if (event.type === 'status' && event.text) {
-          const mappedState = mapAcpStatus(event.text);
-          if (mappedState) {
-            session.state = mappedState;
-            this.emit(sessionId, { sessionId, state: mappedState });
+      // Stream machine-readable events and settle from the typed turn result,
+      // retrying transient provider failures while nothing visible has been
+      // emitted yet (#25/#26). Quota errors are never retried here — the
+      // failover runtime owns provider switches.
+      const maxAttempts = 1 + this.resolvePromptRetries();
+      const backoffBaseMs = this.config.retryBackoffBaseMs ?? 2_000;
+      let lastError: AcpClassifiedError | undefined;
+
+      for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+        let outputBuffer = '';
+        try {
+          for await (const event of turn.events) {
+            if (
+              event.type === 'text_delta' &&
+              event.text &&
+              event.stream !== 'thought' &&
+              event.tag !== 'agent_thought_chunk'
+            ) {
+              outputBuffer += event.text;
+              this.emit(sessionId, { sessionId, state: 'running', output: event.text });
+            } else if (event.type === 'status' && event.text) {
+              const mappedState = mapAcpStatus(event.text);
+              if (mappedState) {
+                session.state = mappedState;
+                this.emit(sessionId, { sessionId, state: mappedState });
+              }
+            } else if (event.type === 'error' && event.message) {
+              throw classifyAcpError(event.message);
+            }
           }
-        } else if (event.type === 'error' && event.message) {
-          settle(() => {
-            session.state = 'failed';
-            const err = classifyAcpError(event.message!);
-            this.emit(sessionId, { sessionId, state: 'failed', error: err });
-          });
+
+          const result = await turn.result;
+          if (session.state === 'cancelled') return;
+          if (result.status === 'completed') {
+            settle(() => {
+              session.state = 'completed';
+              this.emit(sessionId, { sessionId, state: 'completed', output: outputBuffer });
+            });
+            return;
+          }
+          if (result.status === 'cancelled') {
+            settle(() => {
+              session.state = 'cancelled';
+              this.emit(sessionId, { sessionId, state: 'cancelled' });
+            });
+            return;
+          }
+          lastError = classifyAcpError(result.error?.message ?? 'acpx turn failed');
+        } catch (err) {
+          if (session.state === 'cancelled') return;
+          lastError =
+            err instanceof AcpClassifiedError
+              ? err
+              : classifyAcpError(err instanceof Error ? err.message : String(err));
         }
+
+        // Replay only clean failures: a turn that already streamed output may
+        // have produced real effects (files, commits, messages) and must never
+        // be blindly re-executed.
+        const replayable =
+          lastError !== undefined &&
+          isRetryableAcpError(lastError) &&
+          outputBuffer.length === 0 &&
+          attempt < maxAttempts;
+        if (!replayable) break;
+
+        session.state = 'waiting';
+        this.emit(sessionId, { sessionId, state: 'waiting' });
+        await sleep(backoffBaseMs * 2 ** (attempt - 1));
+        if (settled) return; // The watchdog fired during the backoff sleep.
+        // cancelSession may have flipped the state while we slept.
+        const stateAfterBackoff = session.state as HarnessSessionState;
+        if (stateAfterBackoff === 'cancelled') return;
+        session.state = 'running';
+
+        const runtime = await this.getRuntime(session.mcpServers);
+        if (settled) return; // The watchdog fired while reconnecting.
+        turn = runtime.startTurn({
+          handle: session.acpxHandle!,
+          text: prompt,
+          mode: 'prompt',
+          requestId: `${requestId}-retry-${String(attempt)}`,
+          timeoutMs: 0,
+          ...(turnBudget > 0 ? { signal: timeoutController.signal } : {}),
+        });
+        session.activeTurn = turn;
       }
 
-      const result = await turn.result;
-      if (session.state === 'cancelled') return;
-      if (result.status === 'completed') {
-        settle(() => {
-          session.state = 'completed';
-          this.emit(sessionId, { sessionId, state: 'completed', output: outputBuffer });
-        });
-      } else if (result.status === 'cancelled') {
-        settle(() => {
-          session.state = 'cancelled';
-          this.emit(sessionId, { sessionId, state: 'cancelled' });
-        });
-      } else if (result.status === 'failed') {
-        settle(() => {
-          session.state = 'failed';
-          this.emit(sessionId, {
-            sessionId,
-            state: 'failed',
-            error: classifyAcpError(result.error?.message ?? 'acpx turn failed'),
-          });
-        });
-      }
-    } catch (err) {
-      if (session.state === 'cancelled') return;
+      clearTimeout(timeoutTimer);
       settle(() => {
         session.state = 'failed';
         this.emit(sessionId, {
           sessionId,
           state: 'failed',
-          error: classifyAcpError(err instanceof Error ? err.message : String(err)),
+          error: lastError ?? new AcpClassifiedError('acpx turn failed', 'generic'),
         });
       });
     } finally {
       clearTimeout(timeoutTimer);
       delete (session as Partial<AcpxSession>).activeTurn;
     }
+  }
+
+  private resolvePromptRetries(): number {
+    const configured = this.config.promptRetries ?? DEFAULT_PROMPT_RETRIES;
+    return Math.min(Math.max(Math.trunc(configured), 0), 5);
   }
 
   private getSessionState(sessionId: AgentSessionId): AcpxSession {
@@ -733,10 +791,31 @@ export type AcpErrorKind =
   | 'auth'
   | 'quota'
   | 'rate-limit'
+  | 'network'
   | 'permission'
   | 'process'
   | 'compatibility'
   | 'generic';
+
+/** Transient provider failures that a bounded turn retry may recover from. */
+const RETRYABLE_ACP_KINDS: ReadonlySet<AcpErrorKind> = new Set(['rate-limit', 'network']);
+
+/** Patterns observed on recoverable upstream outages (Zen/OpenRouter-style). */
+const TRANSIENT_NETWORK_PATTERNS: readonly RegExp[] = [
+  /service unavailable/iu,
+  /endpoint is unavailable/iu,
+  /\bnetwork[_ -]?error\b/iu,
+  /\beconn(re(fused|set)|closed)\b/iu,
+  /socket hang up/iu,
+  /fetch failed/iu,
+  /bad gateway/iu,
+  /\b50[234]\b/u,
+  /temporarily (?:unavailable|overloaded)/iu,
+];
+
+export function isRetryableAcpError(error: AcpClassifiedError): boolean {
+  return RETRYABLE_ACP_KINDS.has(error.kind);
+}
 
 export class AcpClassifiedError extends Error {
   public readonly kind: AcpErrorKind;
@@ -772,6 +851,9 @@ export function classifyAcpError(message: string): AcpClassifiedError {
   }
   if (lower.includes('rate') || lower.includes('429') || lower.includes('too many')) {
     return new AcpClassifiedError(message, 'rate-limit');
+  }
+  if (TRANSIENT_NETWORK_PATTERNS.some((pattern) => pattern.test(message))) {
+    return new AcpClassifiedError(message, 'network');
   }
   if (lower.includes('permission') || lower.includes('denied') || lower.includes('approval')) {
     return new AcpClassifiedError(message, 'permission');
